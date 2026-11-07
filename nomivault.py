@@ -12,7 +12,7 @@ If auto-discovery fails, follow the DevTools step in the README to find the URL,
 then pass it via --messages-url.
 """
 
-__version__ = "1.6.3"
+__version__ = "1.6.4"
 
 import argparse
 import configparser
@@ -40,7 +40,7 @@ BETA_BASE = "https://beta.nomi.ai/api"
 # App-version string sent by the web client.  Update this if requests start
 # failing with 400 errors — grab the current value from the 'av=' param in
 # any beta.nomi.ai Network request in DevTools.
-BETA_AV   = "20260524201704-428b82ed8a3daa886058087234544447686db197"
+BETA_AV   = "20261105221850-a7c3b685ec88d2a109b08ec727aa13a7dae038b2"
 OUTPUT_DIR = Path(__file__).parent / "output"
 
 # Mind-map category API names → display labels shown in the web app
@@ -437,6 +437,32 @@ def fetch_all_messages(nomi_uuid: str, api_key: str, pattern: str,
 # beta.nomi.ai API (voice-call transcripts)
 # ---------------------------------------------------------------------------
 
+# Problems that don't crash a run but mean part of the archive is stale or
+# missing (an endpoint returned 404, the token expired, a response changed
+# shape, ...). main() prints them at the end of the run and, when SMTP is
+# configured, emails them — otherwise a quiet API change can go unnoticed
+# for weeks.
+_RUN_PROBLEMS: list = []
+_PROBLEM_CONTEXT = ""   # e.g. "[Aria] " — set per Nomi/group by _run()
+
+# beta.nomi.ai paths where a 404 is normal rather than a sign of API drift:
+# group mind maps, voice-call transcripts, and single mind-map term details.
+_OPTIONAL_PATH_RE = re.compile(r"/mind-maps/group-chats/|/voice-calls/|/memory-terms/[^/?]+$")
+
+
+def _report_problem(msg: str) -> None:
+    entry = f"{_PROBLEM_CONTEXT}{msg}"
+    if entry not in _RUN_PROBLEMS:
+        _RUN_PROBLEMS.append(entry)
+
+
+def _problem_summary() -> str:
+    lines = [f"⚠  {len(_RUN_PROBLEMS)} problem(s) detected this run — "
+             f"part of the archive may be stale or incomplete:"]
+    lines += [f"   • {p}" for p in _RUN_PROBLEMS]
+    return "\n".join(lines)
+
+
 def beta_api_get(path: str, token: str, extra: dict | None = None):
     """GET from the beta.nomi.ai internal web API.
 
@@ -472,8 +498,13 @@ def beta_api_get(path: str, token: str, extra: dict | None = None):
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
+            _report_problem(f"Auth failed (HTTP {exc.code}) for {path} — "
+                            f"the session token has probably expired")
             return "AUTH_FAILED"
         if exc.code == 404:
+            if not _OPTIONAL_PATH_RE.search(path):
+                _report_problem(f"{path} returned 404 — Nomi.ai may have "
+                                f"changed or removed this endpoint")
             return None
         body = exc.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"HTTP {exc.code} for {BETA_BASE}{path}: {body}") from exc
@@ -572,6 +603,10 @@ def fetch_beta_group_messages(group_id, token: str,
         if not data:
             break
 
+        if "messages" not in data:
+            _report_problem("Group message response has no 'messages' field — "
+                            "Nomi.ai may have changed its format")
+            break
         batch = data.get("messages", [])
         for s in data.get("selfies", []):
             if s.get("id"):
@@ -676,6 +711,10 @@ def fetch_beta_messages(nomi_id, token: str,
         if not data:
             break
 
+        if "messages" not in data:
+            _report_problem("Chat message response has no 'messages' field — "
+                            "Nomi.ai may have changed its format")
+            break
         batch = data.get("messages", [])
 
         # Voice calls and numeric ID are only in the first (newest) response
@@ -848,34 +887,132 @@ def _media_item_key(item: dict) -> str | None:
     """Return whichever identifier a media item is actually keyed by.
 
     Most media types (Selfie, CharacterImage) use "id". VideoRequest and
-    ImageEditRequest use "uuid" instead and have no "id" field at all —
-    the download functions for those two already know this (see
-    download_video_media / download_image_edit), but the generic
-    dedup/caching logic needs the same fallback so those items don't get
+    ImageEditRequest use "uuid" instead — the download functions for those
+    two already know this (see download_video_media / download_image_edit),
+    but the generic logic needs the same fallback so those items don't get
     silently dropped for lacking an "id".
     """
     return item.get("id") or item.get("uuid")
 
 
+def _media_item_ids(item: dict) -> set:
+    """Every string identifier a media item is known by.
+
+    Two entries sharing any one of these are the same item. Only strings
+    count: VideoRequest/ImageEditRequest also carry small integer "id"s that
+    are only unique within their own table, so they could collide across
+    types.
+    """
+    return {v for v in (item.get("id"), item.get("uuid"), item.get("mediaItemUuid"))
+            if isinstance(v, str) and v}
+
+
+def _media_downloaded(item: dict, media_dir: Path) -> bool:
+    """True if every local file this media item needs exists on disk."""
+    if item.get("mediaType") == "VideoRequest":
+        return all(item.get(k) and (media_dir / item[k]).exists()
+                   for k in ("preview_filename", "video_filename"))
+    return bool(item.get("local_filename")) and (media_dir / item["local_filename"]).exists()
+
+
+# Media-item kinds the archive deliberately doesn't keep (user uploads come
+# from the chat messages instead).
+_UNARCHIVED_MEDIA_KEYS = ("userImageUpload", "avatarCreatorGeneration", "userAnchorLook")
+
+
+def _flatten_media_item(mi: dict) -> dict | None:
+    """Convert one /media-items wrapper into the flat per-item shape the rest
+    of the script (cache, dedup, downloads, gallery) uses.
+
+    The API wraps each item as {uuid, created, type, selfieImageId,
+    selfieRequest, characterImage, imageEditRequest, videoRequest, ...} with
+    the real data nested under whichever of those fields applies. The
+    wrapper's own "uuid" is kept as "mediaItemUuid" — it's what the
+    /api/media-items/{uuid}/image.webp download endpoint takes, and it can't
+    go in "uuid" because VideoRequest/ImageEditRequest items already use
+    that field for their own request UUID.
+
+    Returns None for anything that isn't an image/video the archive keeps
+    (e.g. user uploads, which come from the chat messages instead).
+    """
+    mu = mi.get("uuid")
+    ci, ier, vr, sr = (mi.get("characterImage"), mi.get("imageEditRequest"),
+                       mi.get("videoRequest"), mi.get("selfieRequest"))
+    if isinstance(ci, dict):
+        flat = dict(ci)
+        flat["mediaType"] = "CharacterImage"
+        flat["id"] = flat.get("id") or mu
+    elif isinstance(ier, dict):
+        flat = dict(ier)
+        flat["mediaType"] = "ImageEditRequest"
+    elif isinstance(vr, dict):
+        flat = dict(vr)
+        flat["mediaType"] = "VideoRequest"
+    elif isinstance(sr, dict) and mi.get("selfieImageId"):
+        flat = {
+            "mediaType":       "Selfie",
+            "id":              mi["selfieImageId"],
+            "selfieRequestId": sr.get("id"),
+            "completed":       sr.get("completed"),
+            "type":            sr.get("type"),
+            "status":          sr.get("status"),
+            "artPrompt":       sr.get("artPrompt"),
+            "artSettings":     sr.get("artSettings"),
+            "nomiId":          sr.get("nomiId"),
+            "groupChatId":     sr.get("groupChatId"),
+        }
+    else:
+        return None
+    flat["mediaItemUuid"] = mu
+    flat["hidden"] = bool(mi.get("hidden") or flat.get("hidden"))
+    if (not flat.get("completed") and flat["mediaType"] != "CharacterImage"
+            and flat.get("status") == "Completed"):
+        flat["completed"] = mi.get("created")
+    return flat
+
+
 def fetch_selfies(nomi_id, token: str) -> list:
     """Return metadata for every non-hidden, completed media item (all pages).
 
-    Accepts any ``mediaType`` the API returns so that future or lesser-known
-    types (e.g. image transformations) are not silently dropped.  The download
-    loop in ``_run()`` handles known types explicitly and falls back to the
-    selfie-image URL for anything else.
+    Reads /nomis/{id}/media-items (which replaced the old /medias list) and
+    flattens each wrapper with ``_flatten_media_item`` so the download loop
+    in ``_run()`` can handle known types explicitly.
     """
     all_selfies: list = []
+    skipped_types: dict = {}
+    unrecognized: dict = {}
+    # The web client sends a timestamp (si) and a device id (di) on this call.
+    si = int(time.time() * 1000)
+    di = str(_uuid_mod.uuid4())
     page = 1
     while True:
         data = beta_api_get(
-            f"/nomis/{nomi_id}/medias", token,
-            extra={"page": page, "withCharacterImages": "true"},
+            f"/nomis/{nomi_id}/media-items", token,
+            extra={"page": page, "si": si, "di": di},
         )
-        if not data or data == "AUTH_FAILED":
+        if data == "AUTH_FAILED":
+            print(f"  ⚠  Media list: auth failed on page {page} — check your --token value.")
+            break
+        if not data:
+            print(f"  ⚠  Media list: no data returned for page {page} "
+                  f"(endpoint missing or empty).")
+            break
+        if "mediaItems" not in data:
+            _report_problem("Media list response has no 'mediaItems' field — "
+                            "Nomi.ai may have changed its format")
             break
         batch = []
-        for m in data.get("medias", []):
+        for mi in data.get("mediaItems", []):
+            m = _flatten_media_item(mi)
+            if m is None:
+                t = mi.get("type")
+                if isinstance(mi.get("selfieRequest"), dict):
+                    pass   # selfie still being generated — picked up next run
+                elif any(mi.get(k) for k in _UNARCHIVED_MEDIA_KEYS):
+                    skipped_types[t] = skipped_types.get(t, 0) + 1
+                else:
+                    unrecognized[t] = unrecognized.get(t, 0) + 1
+                continue
             if m.get("hidden"):
                 continue
             # CharacterImage has no "completed" field — always include it.
@@ -884,10 +1021,6 @@ def fetch_selfies(nomi_id, token: str) -> list:
             if not (m.get("completed") or m.get("mediaType") == "CharacterImage"):
                 continue
             if not _media_item_key(m):
-                # Every media item is keyed by "id" or "uuid" elsewhere
-                # (dedup, filenames, downloads) — skip anything missing
-                # both rather than crash, but flag it since it means the
-                # API returned a shape we haven't seen before.
                 print(f"  ℹ  Skipping media item with no \"id\" or \"uuid\" field "
                       f"(mediaType={m.get('mediaType')!r}): {m}")
                 continue
@@ -897,6 +1030,14 @@ def fetch_selfies(nomi_id, token: str) -> list:
             break
         page += 1
         time.sleep(0.2)
+
+    if unrecognized:
+        desc = ", ".join(f"{t} ×{n}" for t, n in sorted(unrecognized.items(), key=str))
+        print(f"  ⚠  Media item(s) in a shape this script doesn't recognize: {desc}")
+        _report_problem(f"Unrecognized media item(s), not archived: {desc}")
+    if skipped_types:
+        print("  ℹ  Skipped media item type(s) the archive doesn't keep: "
+              + ", ".join(f"{t} ×{n}" for t, n in sorted(skipped_types.items(), key=str)))
 
     # The API can return the same item on more than one page (pagination
     # overlap), which would otherwise slip past the caller's dedup-against-
@@ -910,7 +1051,7 @@ def fetch_selfies(nomi_id, token: str) -> list:
     seen_ids: set = set()
     deduped: list = []
     for item in all_selfies:
-        ids = {v for v in (item.get("id"), item.get("uuid")) if v}
+        ids = _media_item_ids(item)
         if ids and ids & seen_ids:
             continue
         seen_ids |= ids
@@ -943,6 +1084,41 @@ def _video_filename(video: dict, safe_name: str) -> tuple[str, str]:
         f"{safe_name}_{ts}_{uid}_preview.webp",
         f"{safe_name}_{ts}_{uid}.mp4",
     )
+
+
+def _media_item_image_url(item: dict) -> str | None:
+    """URL of a media item's image in the current /media-items scheme, or None
+    for items (cached from before it existed, group selfies) that lack the
+    wrapper's mediaItemUuid."""
+    mu = item.get("mediaItemUuid")
+    return f"https://beta.nomi.ai/api/media-items/{mu}/image.webp?imageVersion=2" if mu else None
+
+
+def _download_first_ok(urls: list, dest: Path, token: str,
+                       accept: str = "image/webp,image/*",
+                       timeout: int = 30) -> Exception | None:
+    """Try each URL in turn, saving the first successful response to *dest*.
+
+    Returns None on success, otherwise the last error (or a RuntimeError if
+    *urls* was empty).
+    """
+    last_exc: Exception | None = RuntimeError("no download URL available")
+    for url in urls:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Cookie":  f"__Secure-next-auth.session-token={token}",
+                "Referer": "https://beta.nomi.ai/",
+                "Accept":  accept,
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                dest.write_bytes(resp.read())
+            return None
+        except Exception as exc:
+            last_exc = exc
+    return last_exc
 
 
 def download_video_media(video: dict, selfies_dir: Path, token: str,
@@ -983,6 +1159,8 @@ def download_video_media(video: dict, selfies_dir: Path, token: str,
         f"https://beta.nomi.ai/api/video-requests/{uid}/preview.webp",
         preview_dest, "image/webp,image/*",
     )
+    if not preview_ok and video.get("mediaItemUuid"):
+        preview_ok = _dl(_media_item_image_url(video), preview_dest, "image/webp,image/*")
     video_ok = _dl(
         f"https://beta.nomi.ai/api/video-requests/{uid}.mp4",
         video_dest, "video/mp4,video/*",
@@ -1010,22 +1188,15 @@ def download_character_image(img: dict, selfies_dir: Path, token: str,
     dest     = selfies_dir / filename
     if dest.exists():
         return filename
-    url = f"https://beta.nomi.ai/api/nomis/{nomi_id}/images/{img_id}.webp"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Cookie":  f"__Secure-next-auth.session-token={token}",
-            "Referer": "https://beta.nomi.ai/",
-            "Accept":  "image/webp,image/*",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            dest.write_bytes(resp.read())
+    urls = [u for u in (
+        _media_item_image_url(img),
+        f"https://beta.nomi.ai/api/nomis/{nomi_id}/images/{img_id}.webp",
+    ) if u]
+    exc = _download_first_ok(urls, dest, token)
+    if exc is None:
         return filename
-    except Exception as exc:
-        print(f"    ⚠  Could not download character image {img_id[:8]}…: {exc}")
-        return None
+    print(f"    ⚠  Could not download character image {img_id[:8]}…: {exc}")
+    return None
 
 
 def download_profile_picture(picture_image_id: str, selfies_dir: Path, token: str,
@@ -1118,34 +1289,25 @@ def download_selfie_image(selfie: dict, selfies_dir: Path, token: str,
     """
     img_id   = str(selfie.get("id", ""))
     req_id   = selfie.get("selfieRequestId")
-    if not req_id:
+    urls = [u for u in (
+        _media_item_image_url(selfie),
+        (f"https://beta.nomi.ai/api/selfie-requests/{req_id}/images/{img_id}.webp"
+         if req_id else None),
+    ) if u]
+    if not urls:
         mt = selfie.get("mediaType", "unknown")
         print(f"    ⚠  Skipping {mt} (id={img_id[:8] if img_id else '?'}) "
-              f"— no selfieRequestId; download URL unknown for this media type.")
+              f"— no selfieRequestId or mediaItemUuid; download URL unknown for this media type.")
         return None
     filename = _selfie_filename(selfie, safe_name)
     dest     = selfies_dir / filename
     if dest.exists():
         return filename
-    url = (
-        f"https://beta.nomi.ai/api/selfie-requests/{req_id}"
-        f"/images/{img_id}.webp"
-    )
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Cookie":  f"__Secure-next-auth.session-token={token}",
-            "Referer": "https://beta.nomi.ai/",
-            "Accept":  "image/webp,image/*",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            dest.write_bytes(resp.read())
+    exc = _download_first_ok(urls, dest, token)
+    if exc is None:
         return filename
-    except Exception as exc:
-        print(f"    ⚠  Could not download selfie {img_id[:8]}…: {exc}")
-        return None
+    print(f"    ⚠  Could not download selfie {img_id[:8]}…: {exc}")
+    return None
 
 
 def _image_edit_filename(item: dict, safe_name: str) -> str:
@@ -1178,22 +1340,15 @@ def download_image_edit(item: dict, selfies_dir: Path, token: str,
     if dest.exists():
         return filename
 
-    url = f"https://beta.nomi.ai/api/image-edit-requests/{req_uuid}/edited-image.webp"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Cookie":  f"__Secure-next-auth.session-token={token}",
-            "Referer": "https://beta.nomi.ai/",
-            "Accept":  "image/webp,image/*",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            dest.write_bytes(resp.read())
+    urls = [u for u in (
+        _media_item_image_url(item),
+        f"https://beta.nomi.ai/api/image-edit-requests/{req_uuid}/edited-image.webp",
+    ) if u]
+    exc = _download_first_ok(urls, dest, token)
+    if exc is None:
         return filename
-    except Exception as exc:
-        print(f"    ⚠  Could not download image edit {req_uuid[:8]}: {exc}")
-        return None
+    print(f"    ⚠  Could not download image edit {req_uuid[:8]}: {exc}")
+    return None
 
 
 _MIME_TO_EXT: dict = {
@@ -2645,12 +2800,146 @@ def _load_smtp_config(path: str | None) -> dict | None:
         return None
 
 
-def _send_error_email(cfg: dict, subject: str, body: str) -> None:
-    """Send a plain-text error notification via SMTP with STARTTLS."""
+# kind -> (accent colour, pale background, badge label)
+_EMAIL_KINDS = {
+    "problems": ("#b45309", "#fef3c7", "NEEDS ATTENTION"),
+    "failed":   ("#b91c1c", "#fee2e2", "RUN FAILED"),
+    "test":     ("#047857", "#d1fae5", "TEST"),
+}
+
+
+def _problem_hints(problems: list) -> list:
+    """Short 'what to do' pointers matched to the kinds of problems seen."""
+    text = " ".join(problems)
+    hints = []
+    if "Auth failed" in text:
+        hints.append("Your session token has probably expired. Copy a fresh "
+                     "<code>__Secure-next-auth.session-token</code> cookie from "
+                     "beta.nomi.ai (DevTools → Application → Cookies) and update your "
+                     "<code>--token</code> value.")
+    if any(w in text for w in ("404", "format", "Unrecognized", "Unknown media")):
+        hints.append("Nomi.ai has probably changed its web API, so the script itself "
+                     "likely needs an update. Until then, new content may not be "
+                     "archived — what's already saved is unaffected.")
+    if "couldn't be downloaded" in text or "profile picture" in text:
+        hints.append("Some files couldn't be fetched. If it's a one-off network "
+                     "hiccup, the next run will retry; if it keeps showing up, the "
+                     "download URL may have changed.")
+    return hints
+
+
+def _build_email_html(kind: str, headline: str, intro: str, problems: list,
+                      output: str, host: str, max_output_lines: int = 250) -> str:
+    """Build a self-contained, inline-styled HTML email body.
+
+    Table layout and inline CSS only, since mail clients strip <style> blocks
+    and ignore most modern layout. The full, untruncated run output is always
+    in the plain-text alternative part.
+    """
+    import re as _re
+    from html import escape as esc
+
+    accent, pale, badge = _EMAIL_KINDS.get(kind, _EMAIL_KINDS["problems"])
+    font = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif"
+    mono = "SFMono-Regular,Consolas,'Liberation Mono',Menlo,monospace"
+
+    problem_rows = ""
+    for prob in problems:
+        m = _re.match(r"^\[(.+?)\]\s*(.*)$", prob, _re.S)
+        who, msg = (m.group(1), m.group(2)) if m else ("", prob)
+        chip = (f'<span style="display:inline-block;background:{pale};color:{accent};'
+                f'font-size:12px;font-weight:600;padding:2px 8px;border-radius:10px;'
+                f'margin-bottom:4px">{esc(who)}</span><br>') if who else ""
+        problem_rows += (
+            f'<tr><td style="padding:10px 14px;border-left:4px solid {accent};'
+            f'background:#f9fafb;font-size:14px;line-height:1.45;color:#111827">'
+            f'{chip}{esc(msg)}</td></tr>'
+            f'<tr><td style="height:8px;line-height:8px;font-size:0">&nbsp;</td></tr>'
+        )
+    problems_block = ""
+    if problems:
+        problems_block = (
+            f'<tr><td style="padding:20px 28px 4px;font-size:13px;font-weight:700;'
+            f'letter-spacing:.06em;color:#6b7280">WHAT NEEDS ATTENTION</td></tr>'
+            f'<tr><td style="padding:8px 28px 0"><table role="presentation" width="100%" '
+            f'cellpadding="0" cellspacing="0" border="0">{problem_rows}</table></td></tr>'
+        )
+
+    hints = _problem_hints(problems)
+    hints_block = ""
+    if hints:
+        items = "".join(f'<li style="margin:0 0 6px">{h}</li>' for h in hints)
+        hints_block = (
+            f'<tr><td style="padding:12px 28px 4px;font-size:13px;font-weight:700;'
+            f'letter-spacing:.06em;color:#6b7280">WHAT TO DO</td></tr>'
+            f'<tr><td style="padding:4px 28px 0 28px;font-size:14px;line-height:1.5;'
+            f'color:#374151"><ul style="margin:6px 0 0;padding-left:20px">{items}</ul></td></tr>'
+        )
+
+    output_block = ""
+    if output.strip():
+        lines = output.rstrip().splitlines()
+        note = ""
+        if len(lines) > max_output_lines:
+            note = (f'<div style="font-size:12px;color:#6b7280;margin-bottom:6px">'
+                    f'Showing the last {max_output_lines} of {len(lines)} lines — the '
+                    f'plain-text version of this email has the full output.</div>')
+            lines = lines[-max_output_lines:]
+        output_block = (
+            f'<tr><td style="padding:20px 28px 4px;font-size:13px;font-weight:700;'
+            f'letter-spacing:.06em;color:#6b7280">RUN OUTPUT</td></tr>'
+            f'<tr><td style="padding:6px 28px 0">{note}'
+            f'<pre style="margin:0;padding:12px 14px;background:#111827;color:#e5e7eb;'
+            f'font-family:{mono};font-size:12px;line-height:1.5;border-radius:6px;'
+            f'white-space:pre-wrap;word-break:break-word">{esc(chr(10).join(lines))}</pre>'
+            f'</td></tr>'
+        )
+
+    when = datetime.now().strftime("%b %d, %Y %I:%M %p").replace(" 0", " ")
+    return (
+        f'<!DOCTYPE html><html><head><meta charset="utf-8">'
+        f'<meta name="viewport" content="width=device-width,initial-scale=1"></head>'
+        f'<body style="margin:0;padding:0;background:#f3f4f6">'
+        f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
+        f'style="background:#f3f4f6"><tr><td align="center" style="padding:24px 12px">'
+        f'<table role="presentation" width="640" cellpadding="0" cellspacing="0" border="0" '
+        f'style="width:100%;max-width:640px;background:#ffffff;border:1px solid #e5e7eb;'
+        f'border-radius:10px;font-family:{font}">'
+        f'<tr><td style="height:5px;line-height:5px;font-size:0;background:{accent};'
+        f'border-radius:10px 10px 0 0">&nbsp;</td></tr>'
+        f'<tr><td style="padding:24px 28px 0;font-size:13px;font-weight:700;'
+        f'letter-spacing:.08em;color:#6b7280">NOMIVAULT &nbsp;'
+        f'<span style="background:{pale};color:{accent};padding:3px 9px;border-radius:10px;'
+        f'font-size:11px;letter-spacing:.06em">{badge}</span></td></tr>'
+        f'<tr><td style="padding:10px 28px 0;font-size:22px;font-weight:700;'
+        f'line-height:1.3;color:#111827">{esc(headline)}</td></tr>'
+        f'<tr><td style="padding:8px 28px 0;font-size:14px;line-height:1.5;color:#4b5563">'
+        f'{esc(intro)}</td></tr>'
+        f'{problems_block}{hints_block}{output_block}'
+        f'<tr><td style="padding:24px 28px;font-size:12px;color:#9ca3af;'
+        f'border-top:1px solid #f3f4f6">NomiVault {esc(__version__)} &middot; {esc(host)} '
+        f'&middot; {esc(when)}</td></tr>'
+        f'</table></td></tr></table></body></html>'
+    )
+
+
+def _send_error_email(cfg: dict, subject: str, body: str,
+                      html_body: str | None = None) -> bool:
+    """Send a notification via SMTP with STARTTLS.
+
+    *body* is the plain-text version; when *html_body* is given the message is
+    multipart/alternative so clients that render HTML show that instead.
+    """
     import smtplib
     from email.mime.text import MIMEText
+    from email.mime.multipart import MIMEMultipart
 
-    msg            = MIMEText(body, "plain", "utf-8")
+    if html_body:
+        msg = MIMEMultipart("alternative")
+        msg.attach(MIMEText(body, "plain", "utf-8"))
+        msg.attach(MIMEText(html_body, "html", "utf-8"))
+    else:
+        msg = MIMEText(body, "plain", "utf-8")
     msg["From"]    = cfg["from"] or cfg["user"]
     msg["To"]      = cfg["to"]
     msg["Subject"] = subject
@@ -2660,9 +2949,11 @@ def _send_error_email(cfg: dict, subject: str, body: str) -> None:
             smtp.starttls()
             smtp.login(cfg["user"], cfg["password"])
             smtp.sendmail(msg["From"], [cfg["to"]], msg.as_string())
-        print(f"Error notification sent to {cfg['to']}", file=sys.stderr)
+        print(f"Notification email sent to {cfg['to']}", file=sys.stderr)
+        return True
     except Exception as exc:
-        print(f"Warning: failed to send error email: {exc}", file=sys.stderr)
+        print(f"Warning: failed to send notification email: {exc}", file=sys.stderr)
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -2671,7 +2962,7 @@ def _send_error_email(cfg: dict, subject: str, body: str) -> None:
 
 def _run(args) -> None:
     """Execute the full archive run.  Called by main(), which handles I/O capture."""
-    global OUTPUT_DIR
+    global OUTPUT_DIR, _PROBLEM_CONTEXT
     if args.output:
         OUTPUT_DIR = Path(args.output).expanduser().resolve()
 
@@ -2733,6 +3024,7 @@ def _run(args) -> None:
 
     for nomi in nomis:
         name      = nomi["name"]
+        _PROBLEM_CONTEXT = f"[{name}] "
         uuid      = nomi["uuid"]
         safe_name = _safe_name(name)
         print(f"Processing: {name}  ({uuid})")
@@ -2891,12 +3183,15 @@ def _run(args) -> None:
         if using_token:
             print("  Fetching media list ...", end=" ", flush=True)
             fresh_selfies = fetch_selfies(cached_num_id, args.token)
+            if not fresh_selfies and all_selfies:
+                _report_problem(f"The media list came back empty although {len(all_selfies)} "
+                                f"item(s) are already archived — new media is not being picked up")
             cached_ids: set = set()
             for s in all_selfies:
-                cached_ids |= {v for v in (s.get("id"), s.get("uuid")) if v}
+                cached_ids |= _media_item_ids(s)
             new_selfies = [
                 s for s in fresh_selfies
-                if not ({v for v in (s.get("id"), s.get("uuid")) if v} & cached_ids)
+                if not (_media_item_ids(s) & cached_ids)
             ]
             all_selfies       = all_selfies + new_selfies
             print(f"{len(fresh_selfies)} total, {len(new_selfies)} new")
@@ -2910,7 +3205,7 @@ def _run(args) -> None:
             _seen_ids: set = set()
             _deduped: list = []
             for s in all_selfies:
-                ids = {v for v in (s.get("id"), s.get("uuid")) if v}
+                ids = _media_item_ids(s)
                 if ids and ids & _seen_ids:
                     continue
                 _seen_ids |= ids
@@ -2927,6 +3222,8 @@ def _run(args) -> None:
             if _new_types:
                 print(f"  ℹ  Unknown media type(s) found: {', '.join(sorted(_new_types))}"
                       f" — these will be skipped.")
+                _report_problem(f"Unknown media type(s) not archived: "
+                                f"{', '.join(sorted(_new_types))}")
 
             selfies_dir = nomi_dir / "media"
             selfies_dir.mkdir(parents=True, exist_ok=True)
@@ -2970,6 +3267,11 @@ def _run(args) -> None:
                             newly_dl += 1
             if newly_dl:
                 print(f"  Downloaded {newly_dl} new media file(s)")
+            _failed_new = [x for x in new_selfies if not _media_downloaded(x, selfies_dir)]
+            if _failed_new:
+                _kinds = ", ".join(sorted({x.get("mediaType") or "?" for x in _failed_new}))
+                _report_problem(f"{len(_failed_new)} new media file(s) couldn't be "
+                                f"downloaded ({_kinds})")
 
             # --- profile picture (currently selected on the Nomi's own record) ---
             # Done after the media download loop so a picture that's also in
@@ -2996,9 +3298,11 @@ def _run(args) -> None:
                     print("downloaded" if was_new else "already up to date")
                 else:
                     print("failed")
+                    _report_problem("Couldn't download the current profile picture")
             else:
                 print("  ℹ  No profile picture ID found on this Nomi's record; "
                       "using its first character image instead.")
+                _report_problem("No profile picture ID found on the Nomi's record")
 
             # --- user uploads (attached images/videos the user sent) ----
             cached_upload_ids = {u["message_uuid"] for u in all_user_uploads}
@@ -3104,6 +3408,7 @@ def _run(args) -> None:
 
         for group in groups:
             group_name      = group["name"]
+            _PROBLEM_CONTEXT = f"[group: {group_name}] "
             group_uuid      = group["uuid"]
             group_id        = group["id"]
             safe_group_name = _safe_name(group_name)
@@ -3405,6 +3710,11 @@ def main() -> int:
             "See smtp.ini.example for the expected format."
         ),
     )
+    parser.add_argument(
+        "--test-email", action="store_true",
+        help="Send a test email using the SMTP settings, then exit — use it to "
+             "confirm the failure/problem alerts will actually reach you.",
+    )
     args = parser.parse_args()
 
     # Resolve SMTP config *before* setting up output capture so that any
@@ -3415,6 +3725,29 @@ def main() -> int:
         if _default_smtp.exists():
             smtp_cfg_path = str(_default_smtp)
     smtp_cfg = _load_smtp_config(smtp_cfg_path)
+
+    if args.test_email:
+        if not smtp_cfg:
+            print("No SMTP settings found — create smtp.ini next to nomivault.py "
+                  "(see smtp.ini.example) or pass --smtp-config FILE.")
+            return 1
+        host = "this machine"
+        try:
+            import socket
+            host = socket.gethostname()
+        except Exception:
+            pass
+        text = ("This is a test from NomiVault. If you can read this, "
+                "failure and problem alerts will reach you.")
+        ok = _send_error_email(
+            smtp_cfg, "NomiVault test email", text,
+            html_body=_build_email_html(
+                "test", "Alerts are working",
+                "This is a test message from NomiVault. If you're reading it, "
+                "failure and problem alerts will reach you at this address.",
+                [], "", host),
+        )
+        return 0 if ok else 1
 
     # Redirect stdout: every print() in _run() goes to the StringIO buffer
     # and (unless --silent) also to the real terminal.
@@ -3432,17 +3765,38 @@ def main() -> int:
         exit_code = 1
         traceback.print_exc(file=sys.stdout)
     finally:
+        if _RUN_PROBLEMS:
+            print("\n" + _problem_summary())
         sys.stdout = real_stdout
 
-    if exit_code != 0 and smtp_cfg:
-        output  = buf.getvalue()
-        subject = "nomi-archive run failed"
+    if (exit_code != 0 or _RUN_PROBLEMS) and smtp_cfg:
+        output = buf.getvalue()
+        host = "this machine"
         try:
             import socket
-            subject = f"nomi-archive failed on {socket.gethostname()}"
+            host = socket.gethostname()
         except Exception:
             pass
-        _send_error_email(smtp_cfg, subject, output)
+        run_output = output
+        if exit_code != 0:
+            subject = f"nomi-archive failed on {host}"
+            kind, headline = "failed", "The archive run failed"
+            intro = ("NomiVault stopped with an error. The end of the run output is "
+                     "below, and it usually says what went wrong.")
+        else:
+            n = len(_RUN_PROBLEMS)
+            subject = f"NomiVault finished with {n} problem(s) on {host}"
+            kind = "problems"
+            headline = f"The archive finished, but {n} thing{'s' if n != 1 else ''} need{'' if n != 1 else 's'} attention"
+            intro = ("The run completed, but part of the archive may be stale or "
+                     "incomplete. You'll get this email on every run until it's fixed.")
+        if _RUN_PROBLEMS:
+            output = _problem_summary() + "\n\n--- full run output ---\n" + output
+        _send_error_email(
+            smtp_cfg, subject, output,
+            html_body=_build_email_html(kind, headline, intro, list(_RUN_PROBLEMS),
+                                        run_output, host),
+        )
 
     return exit_code
 

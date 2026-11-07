@@ -159,6 +159,7 @@ The directory is created automatically if it does not exist.
 | `--messages-url PATTERN` | No | Override the message endpoint pattern for the public API (no-token mode only), e.g. `"/v1/nomis/{uuid}/chats"`. |
 | `--silent` | No | Suppress all terminal output. Run output is still captured and included in the error email if SMTP is configured. |
 | `--smtp-config FILE` | No | Path to an INI file with SMTP settings for error-notification emails. Defaults to `smtp.ini` next to `nomivault.py` when that file exists. |
+| `--test-email` | No | Send a test email using the SMTP settings and exit. Use it to confirm alerts will actually reach you. |
 
 ---
 
@@ -260,11 +261,26 @@ Program:   python.exe
 Arguments: C:\path\to\nomivault.py --key YOUR_KEY --token YOUR_TOKEN --silent
 ```
 
+Run `python3 nomivault.py --key YOUR_API_KEY --test-email` once after setting up `smtp.ini` to confirm the email actually arrives.
+
 ### What happens on failure
 
 - The script exits with code `1` on any unrecoverable error.
 - If `smtp.ini` is present (or `--smtp-config FILE` is passed), a notification email is sent to the address in the `to` field. The email subject includes your hostname and the body contains the complete run output.
 - If no SMTP config is found, the non-zero exit code alone signals the failure to the scheduler.
+
+### Problems that don't stop the run
+
+Nomi.ai's web API is undocumented and changes without notice. When that happens the script can keep running while quietly archiving less than it should — for example, new images stop appearing. To catch this, the script tracks "problems" during a run and, if there are any, lists them at the end of the output and emails them (subject: `NomiVault finished with N problem(s)`), even though the run itself finished normally. It flags:
+
+- an endpoint on beta.nomi.ai returning 404 (apart from a few where that's normal, like group mind maps)
+- an expired or rejected session token
+- a response that no longer has the fields the script expects
+- a media list that comes back empty although media is already archived
+- media items of a type the script doesn't recognize
+- new media files, or the current profile picture, that couldn't be downloaded
+
+While a problem persists you'll get an email on every run until it's fixed.
 
 ---
 
