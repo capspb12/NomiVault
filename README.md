@@ -23,6 +23,8 @@ Find this script useful?  Consider making a donation through PayPal at [toddkarw
 | **Chat transcript** | ![](screenshots/03-chat-desktop.png) | ![](screenshots/04-chat-mobile.png) |
 | **Mind map** | ![](screenshots/05-mindmap-desktop.png) | ![](screenshots/06-mindmap-mobile.png) |
 | **Media gallery** | ![](screenshots/07-media-desktop.png) | ![](screenshots/08-media-mobile.png) |
+| **Year-end Wraps** | ![](screenshots/09-wraps-desktop.png) | ![](screenshots/10-wraps-mobile.png) |
+| **A year-end wrap** | ![](screenshots/11-wrap-desktop.png) | ![](screenshots/12-wrap-mobile.png) |
 
 </details>
 
@@ -38,6 +40,7 @@ Find this script useful?  Consider making a donation through PayPal at [toddkarw
   - Videos downloaded as `.mp4` with a preview thumbnail and play button; clicking autoplays in a lightbox
   - Videos are excluded from the chat transcript and appear only in the media gallery
 - **User-uploaded media** — images and videos you send to your Nomi are downloaded and displayed inline in the chat transcript; video thumbnails are shown with a play-button overlay
+- **Nomi Wrapped** — the year-end summaries Nomi.ai creates for some Nomis (stats, moments, and closing note or video) are saved as an offline page with the original design and animations
 - **Incremental updates** — re-running the script only downloads new messages, calls, and media; existing history is preserved in a JSON cache
 - **Local timestamps** — all message times are converted to your browser's local timezone automatically
 - **Cross-page navigation** — chat, mind map, and media pages all link to each other
@@ -176,6 +179,9 @@ output/
     <NomiName>-mind-map.html          Mind map with Lore, Topics, and Goals sections
     <NomiName>-media.html             Media gallery with selfies, character images, and videos
     <NomiName>.json                   Cache file used for incremental updates — do not delete
+    <NomiName>-wraps.html             List of that Nomi's saved year-end wraps
+    <NomiName>-wrapped-<year>.html    Year-end "Wrapped" summary, for Nomis that have one
+    <NomiName>-wrapped-<year>.json    Saved data for that page — do not delete
     media/
       *.webp                         Selfies, character images, video preview thumbnails, user uploads
       *.mp4                          Downloaded video files
@@ -206,6 +212,16 @@ pip install markdown
 ```
 
 Without it, dossier text is shown as plain formatted text and all other mind map features still work normally.
+
+---
+
+## Nomi Wrapped
+
+With `--token`, the script also saves the year-end "Wrapped" summary of every Nomi that has one. A **Year-end Wraps** button on that Nomi's pages opens a list of the saved years, each shown as a Polaroid with the Nomi's profile picture from that year. Not every Nomi has a summary, and Nomi.ai only includes the closing video for paid accounts; neither is treated as a problem.
+
+- **Run the script while the summaries are still up.** Nomi.ai may take them down after the holidays. Once saved, a summary is never removed — not by `--full`, and not if it disappears from Nomi.ai. If Nomi.ai rewrites one, the page shows the new version and the earlier text is kept in `<NomiName>-wrapped-<year>-before-<date>.json`.
+- **The design comes from Nomi.ai.** The first time a summary is saved, the script downloads the public script, stylesheet, and fonts that draw the page (about 640 KB) into `output/wrapped-design/<year>/` and builds them into the page. Only the exact versions NomiVault was tested with are accepted. If they're no longer available, the summary is saved with a plain layout instead.
+- Sharing buttons are left out, since they need Nomi.ai's servers.
 
 ---
 

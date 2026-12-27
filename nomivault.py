@@ -12,10 +12,13 @@ If auto-discovery fails, follow the DevTools step in the README to find the URL,
 then pass it via --messages-url.
 """
 
-__version__ = "1.6.4"
+__version__ = "1.7.0"
 
 import argparse
+import base64
 import configparser
+import hashlib
+import html as html_lib
 import io
 import json
 import re
@@ -26,6 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import urllib.request
 import urllib.error
+import urllib.parse
 import uuid as _uuid_mod
 
 try:
@@ -446,8 +450,10 @@ _RUN_PROBLEMS: list = []
 _PROBLEM_CONTEXT = ""   # e.g. "[Aria] " — set per Nomi/group by _run()
 
 # beta.nomi.ai paths where a 404 is normal rather than a sign of API drift:
-# group mind maps, voice-call transcripts, and single mind-map term details.
-_OPTIONAL_PATH_RE = re.compile(r"/mind-maps/group-chats/|/voice-calls/|/memory-terms/[^/?]+$")
+# group mind maps, voice-call transcripts, single mind-map term details, and
+# year-end "Wrapped" summaries (which may be taken down after the holidays).
+_OPTIONAL_PATH_RE = re.compile(r"/mind-maps/group-chats/|/voice-calls/|/memory-terms/[^/?]+$"
+                               r"|/wrapped/\d{4}$")
 
 
 def _report_problem(msg: str) -> None:
@@ -1492,11 +1498,14 @@ def _ts_html(raw: str, cls: str = "ts") -> str:
 def _nav_bar(current: str,
              chat_link: str | None,
              mind_map_link: str | None,
-             selfies_link: str | None) -> str:
-    """Render the shared 3-button navigation bar used in every page header.
+             selfies_link: str | None,
+             wraps_link: str | None = None) -> str:
+    """Render the shared navigation bar used in every page header.
 
-    *current* is ``'chat'``, ``'mindmap'``, or ``'selfies'``.
+    *current* is ``'chat'``, ``'mindmap'``, ``'media'``, ``'wraps'`` (the list
+    of year-end wraps), or ``'wrap'`` (one of them).
     The active page is a non-linked ``<span>``; missing pages are omitted.
+    On a single wrap the button is highlighted but still leads to the list.
     """
     def btn(label: str, href: str | None, name: str) -> str:
         if name == current:
@@ -1511,6 +1520,10 @@ def _nav_bar(current: str,
         btn("Mind Map", mind_map_link, "mindmap"),
         btn("Media",    selfies_link,  "media"),
     ]
+    if current == "wrap" and wraps_link:
+        parts.append(f'<a href="{wraps_link}" class="nav-btn active">Year-end Wraps</a>')
+    else:
+        parts.append(btn("Year-end Wraps", wraps_link, "wraps"))
     parts = [p for p in parts if p]
     return '<nav class="top-nav">' + "".join(parts) + "</nav>" if parts else ""
 
@@ -1527,14 +1540,42 @@ _NAV_CSS = """\
     .nav-btn.active {
       background: #1a2d3d; color: #e0e0e0; border-color: #4a9eff; cursor: default;
     }
+    a.nav-btn.active { cursor: pointer; }
     @media (max-width: 640px) {
-      header { flex-wrap: wrap; padding: 10px 14px; gap: 8px; }
+      body > header { flex-wrap: wrap; padding: 10px 14px; gap: 8px; }
       .header-info { width: 100%; }
-      header h1 { font-size: 1.1rem; }
-      header p  { font-size: 0.72rem; }
-      .top-nav { gap: 5px; }
+      body > header h1 { font-size: 1.1rem; }
+      body > header p  { font-size: 0.72rem; }
+      .top-nav { gap: 5px; width: 100%; }
       .nav-btn { font-size: 0.72rem; padding: 5px 9px; }
     }"""
+
+# Keeps --header-height right as the header wraps onto more lines.
+_HEADER_HEIGHT_JS = """
+(function () {
+  var header = document.querySelector('body > header');
+  function measure() {
+    document.documentElement.style.setProperty('--header-height', header.offsetHeight + 'px');
+  }
+  measure();
+  window.addEventListener('resize', measure);
+})();
+"""
+
+# The page header of the year-end wrap pages, matching the other pages. Scoped
+# to the page's own header because Nomi.ai's Wrapped design has headers too.
+_WRAP_HEADER_CSS = """\
+    body > header, body > header * { box-sizing: border-box; margin: 0; padding: 0; }
+    body > header {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #16213e; border-bottom: 1px solid #0f3460; color: #e0e0e0;
+      padding: 18px 24px; position: sticky; top: 0; z-index: 10;
+      display: flex; align-items: center; gap: 16px;
+    }
+    .header-info { flex: 1; min-width: 0; }
+    body > header h1 { font-size: 1.3rem; color: #e94560; font-weight: 600; }
+    body > header p  { font-size: 0.8rem; color: #888; margin-top: 3px; }
+""" + _NAV_CSS
 
 
 def _html_escape(text: str) -> str:
@@ -1566,9 +1607,641 @@ def _md_to_html(text: str) -> str:
     return "<div style='white-space:pre-wrap'>" + _html_escape(text) + "</div>"
 
 
+# ---------------------------------------------------------------------------
+# Nomi Wrapped (year-end summaries)
+# ---------------------------------------------------------------------------
+#
+# Each December Nomi.ai publishes a "Wrapped" summary for some Nomis: a stats
+# panel, a handful of moments written by the Nomi, and a closing note (over a
+# video for paid accounts). The text and media come from a normal JSON
+# endpoint. The look comes from a small script + stylesheet + fonts that
+# Nomi.ai serves publicly; those are downloaded once and embedded in the saved
+# page, so it renders offline with the original design. They are Nomi.ai's own
+# files, so they're fetched at run time rather than shipped with NomiVault.
+#
+# Per Nomi: <Name>-wraps.html, which lists the years. Per Nomi and year:
+# <Name>-wrapped-<year>.html (the page),
+# <Name>-wrapped-<year>.json (the data; kept apart from the main cache so that
+# --full, or Nomi.ai retiring the feature, can never lose a saved summary) and
+# media/<Name>_wrapped_<year>_*.
+
+WRAPPED_FIRST_YEAR = 2026
+
+# The exact design files each year's page is known to work with, pinned by
+# SHA-256: this is code that ends up inside the archive, so anything that
+# isn't byte-for-byte the reviewed version is rejected (and the page falls
+# back to a plain layout).
+_WRAPPED_DESIGN_BASE = "https://assets.nomi.ai/_next/static/"
+_WRAPPED_DESIGNS: dict = {
+    2026: {
+        "js":  ("chunks/8113.5453344f7ab79688.js",
+                "f1a20dec8e2dc1c63e1f987d7a8b919fadd87aa8d6230935c79103365773c809"),
+        "css": ("css/5652cca0d0d87a93.css",
+                "0d7070555f144714909a54f7715ae8b5fcf87874d1a90dd00f3d87c35d9eec40"),
+        "fonts": [
+            ("media/urbanist-latin-400-normal.861406a6.woff2",
+             "526bab743f8aeba2df182767150d7a354bf57b885f6ff2eab184cd27264b90aa"),
+            ("media/urbanist-latin-700-normal.485b2e39.woff2",
+             "ede48e359fb3f70d13b558e4bf8aea2697e3c86c267cfb4b360fe2d7a621df18"),
+            ("media/CormorantGaramond-Variable.66931de5.woff2",
+             "260a5a1a344733c5f1b5ef82741af5ea24c84b2b882c2ef9f9e328c3f426bc2b"),
+            ("media/CormorantGaramond-Italic.68217dbb.woff2",
+             "319ec8adc8455b1b6e3ded4a996dacf3f96de01a989a6cdf54cd93d49ec7f5c0"),
+            ("media/BebasNeue-Regular.b28c06c6.woff2",
+             "995689e25caf6bfda258d0c1165b9783cc9d4205136b049a252ca4c0e22b3ea7"),
+        ],
+    },
+}
+_wrapped_design_cache: dict = {}   # year -> loaded design (or None), per run
+
+# First line of a page rendered without the original design, so a later run
+# knows it may be replaced by a full one.
+_WRAPPED_SIMPLE_MARK = "<!-- nomivault: wrapped page, simple layout -->"
+
+
+def _wrapped_data_path(nomi_dir: Path, safe_name: str, year: int) -> Path:
+    return nomi_dir / f"{safe_name}-wrapped-{year}.json"
+
+
+def _wrapped_page_name(safe_name: str, year: int) -> str:
+    return f"{safe_name}-wrapped-{year}.html"
+
+
+def _wraps_page_name(safe_name: str) -> str:
+    return f"{safe_name}-wraps.html"
+
+
+def _load_wrapped(nomi_dir: Path, safe_name: str, year: int) -> dict:
+    """Return the saved record ({"wrapped": ..., "files": {url: filename}}), or {}."""
+    try:
+        data = json.loads(_wrapped_data_path(nomi_dir, safe_name, year)
+                          .read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) and isinstance(data.get("wrapped"), dict) else {}
+
+
+def _wrapped_saved_at(nomi_dir: Path, record: dict) -> str:
+    """When the current text of a saved summary was backed up (ISO-8601, UTC).
+
+    Unlike ``last_fetched`` this doesn't move with every run. Records from
+    before it was stored go by when their first media file was downloaded.
+    """
+    if record.get("saved_at"):
+        return record["saved_at"]
+    paths = [nomi_dir / "media" / fn for fn in (record.get("files") or {}).values()]
+    times = [p.stat().st_mtime for p in paths if p.exists()]
+    if times:
+        return datetime.fromtimestamp(min(times), timezone.utc).isoformat()
+    return record.get("last_fetched") or ""
+
+
+def _wrapped_saved_label(saved_at: str) -> str:
+    """ " &middot; Saved <local date and time>", or "" if the date is unknown."""
+    try:
+        when = datetime.fromisoformat(saved_at.replace("Z", "+00:00")).astimezone()
+    except ValueError:
+        return ""
+    return f" &middot; Saved {when.strftime('%b %d, %Y %I:%M %p')}"
+
+
+def _saved_wrapped_years(nomi_dir: Path, safe_name: str) -> list:
+    return [y for y in range(WRAPPED_FIRST_YEAR, datetime.now().year + 1)
+            if _load_wrapped(nomi_dir, safe_name, y)]
+
+
+def _wrapped_text(wrapped: dict) -> list:
+    """The written content of a summary, used to tell a rewrite from a mere stats refresh."""
+    return ([[m.get("title"), m.get("content")] for m in wrapped.get("memories") or []]
+            + [(wrapped.get("closing") or {}).get("content")])
+
+
+def _merge_wrapped(saved: dict, fresh: dict) -> dict:
+    """Prefer *fresh*, but never let an emptied field drop something already
+    saved — e.g. the closing video disappearing when a subscription lapses."""
+    def filled(d: dict) -> dict:
+        return {k: v for k, v in d.items() if v not in (None, "", [], {})}
+    merged = {**saved, **filled(fresh)}
+    merged["closing"] = {**(saved.get("closing") or {}), **filled(fresh.get("closing") or {})}
+    return merged
+
+
+def _wrapped_media_urls(wrapped: dict) -> list:
+    """Every media file a summary refers to, as (label, url)."""
+    closing = wrapped.get("closing") or {}
+    found = [(f"moment-{n}", m.get("imageUrl"))
+             for n, m in enumerate(wrapped.get("memories") or [], 1)]
+    found += [("closing-video", closing.get("videoUrl")),
+              ("closing-image", closing.get("imageUrl")),
+              ("closing-still", closing.get("stillUrl")),
+              ("cover",         wrapped.get("coverUrl")),
+              ("profile",       wrapped.get("profileUrl"))]
+    return [(label, url) for label, url in found if url]
+
+
+def _media_extension(data: bytes) -> str | None:
+    """File extension for *data* based on its first bytes, or None if it isn't media."""
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if data[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    if data[4:8] == b"ftyp":
+        return ".mp4"
+    if data[:4] == b"\x1a\x45\xdf\xa3":
+        return ".webm"
+    return None
+
+
+def _download_wrapped_media(url: str, label: str, media_dir: Path, token: str,
+                            safe_name: str, year: int) -> str | None:
+    """Download one file and return its filename, or None on failure.
+
+    Named after its content, so a regenerated summary never overwrites the
+    earlier one's files, and the cover/closing pictures (usually all the same
+    image) are stored only once.
+    """
+    full_url = urllib.parse.urljoin("https://beta.nomi.ai/", url)
+    parts = urllib.parse.urlsplit(full_url)
+    if (parts.scheme, parts.netloc) != ("https", "beta.nomi.ai"):
+        print(f"    ⚠  Skipped {label}: unexpected address {parts.netloc}")
+        return None   # never send the session cookie anywhere else
+    req = urllib.request.Request(
+        full_url,
+        headers={
+            "Cookie":  f"__Secure-next-auth.session-token={token}",
+            "Referer": "https://beta.nomi.ai/",
+            "Accept":  "image/*,video/*",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = resp.read()
+    except Exception as exc:
+        print(f"    ⚠  Could not download Wrapped {label}: {exc}")
+        return None
+    ext = _media_extension(data)
+    if not ext:
+        print(f"    ⚠  Wrapped {label} isn't a recognized image or video")
+        return None
+    digest = hashlib.sha256(data).hexdigest()[:10]
+    prefix = f"{safe_name}_wrapped_{year}_"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    for existing in media_dir.iterdir():
+        if existing.name.startswith(prefix) and existing.name.endswith(f"_{digest}{ext}"):
+            return existing.name
+    filename = f"{prefix}{label}_{digest}{ext}"
+    (media_dir / filename).write_bytes(data)
+    return filename
+
+
+def update_wrapped(nomi_dir: Path, safe_name: str, nomi_id, token: str) -> None:
+    """Fetch this Nomi's Wrapped summaries and save any that exist.
+
+    Most Nomis don't have one ({"wrapped": null}), which is perfectly normal,
+    as is the endpoint not existing for a year that hasn't been published yet
+    or has been retired. Whatever was saved earlier is never removed.
+    """
+    this_year = datetime.now().year
+    for year in range(max(WRAPPED_FIRST_YEAR, this_year - 1), this_year + 1):
+        path = f"/nomis/{nomi_id}/wrapped/{year}"
+        try:
+            data = beta_api_get(path, token)
+        except Exception as exc:
+            # 4xx: not offered (any more). Anything else is worth knowing about.
+            if not re.match(r"HTTP 4\d\d ", str(exc)):
+                _report_problem(f"Couldn't check for a Wrapped {year} summary: {exc}")
+            continue
+        if data is None or data == "AUTH_FAILED":
+            continue
+        if not isinstance(data, dict) or "wrapped" not in data:
+            _report_problem(f"Unrecognized format for the Wrapped {year} summary")
+            continue
+        fresh = data["wrapped"]
+        if not fresh:
+            continue
+        if (not isinstance(fresh, dict)
+                or not (fresh.get("memories") or fresh.get("closing"))
+                or not all(isinstance(m, dict) for m in fresh.get("memories") or [])):
+            _report_problem(f"Unrecognized format for the Wrapped {year} summary")
+            continue
+
+        record    = _load_wrapped(nomi_dir, safe_name, year)
+        saved     = record.get("wrapped")
+        data_path = _wrapped_data_path(nomi_dir, safe_name, year)
+        wrapped   = _merge_wrapped(saved, fresh) if saved else fresh
+        now       = datetime.now(timezone.utc).isoformat()
+        saved_at  = _wrapped_saved_at(nomi_dir, record) if saved else now
+        if saved and _wrapped_text(saved) != _wrapped_text(wrapped):
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            data_path.replace(data_path.with_name(f"{data_path.stem}-before-{stamp}.json"))
+            saved_at = now
+            print(f"  Wrapped {year} was rewritten on Nomi.ai — keeping the earlier version too")
+
+        media_dir = nomi_dir / "media"
+        files     = dict(record.get("files") or {})
+        failed    = []
+        # Stay with the profile picture saved first, i.e. the one from around
+        # when the summary was made, even if Nomi.ai reports a newer one later.
+        if saved and saved.get("profileUrl") in files:
+            wrapped["profileUrl"] = saved["profileUrl"]
+        for label, url in _wrapped_media_urls(wrapped):
+            if url in files and (media_dir / files[url]).exists():
+                continue
+            filename = _download_wrapped_media(url, label, media_dir, token, safe_name, year)
+            if filename:
+                files[url] = filename
+            elif label != "profile":   # only decorates the list; the cover stands in
+                failed.append(label)
+        if failed:
+            _report_problem(f"{len(failed)} Wrapped {year} file(s) couldn't be "
+                            f"downloaded ({', '.join(failed)})")
+
+        data_path.write_text(json.dumps({
+            "year":         year,
+            "saved_at":     saved_at,
+            "last_fetched": now,
+            "wrapped":      wrapped,
+            "files":        files,
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _load_wrapped_design(year: int) -> dict | None:
+    """Return {"js": str, "css": str} for *year*'s page design, or None.
+
+    Files are kept in <output>/wrapped-design/<year>/, so they're downloaded
+    only once and stay available after Nomi.ai removes them.
+    """
+    if year in _wrapped_design_cache:
+        return _wrapped_design_cache[year]
+    _wrapped_design_cache[year] = None
+    design = _WRAPPED_DESIGNS.get(year)
+    if not design:
+        return None
+
+    folder = OUTPUT_DIR / "wrapped-design" / str(year)
+
+    def load(rel_path: str, sha256: str) -> bytes:
+        dest = folder / rel_path.rsplit("/", 1)[-1]
+        if dest.exists():
+            data = dest.read_bytes()
+            if hashlib.sha256(data).hexdigest() == sha256:
+                return data
+        # Public files — deliberately requested without the session cookie.
+        with urllib.request.urlopen(
+                urllib.request.Request(_WRAPPED_DESIGN_BASE + rel_path,
+                                       headers={"User-Agent": "Mozilla/5.0"}),
+                timeout=60) as resp:
+            data = resp.read()
+        if hashlib.sha256(data).hexdigest() != sha256:
+            raise ValueError(f"{dest.name} isn't the expected version")
+        folder.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+        return data
+
+    try:
+        js  = load(*design["js"]).decode("utf-8")
+        css = load(*design["css"]).decode("utf-8")
+        for rel_path, sha256 in design["fonts"]:
+            font = base64.b64encode(load(rel_path, sha256)).decode("ascii")
+            css  = css.replace(_WRAPPED_DESIGN_BASE + rel_path, f"data:font/woff2;base64,{font}")
+    except Exception as exc:
+        print(f"  ⚠  Wrapped {year} design files unavailable: {exc}")
+        return None
+    _wrapped_design_cache[year] = {"js": js, "css": css}
+    return _wrapped_design_cache[year]
+
+
+# Runs Nomi.ai's own Wrapped script outside their site. It is one webpack
+# chunk whose component draws into a plain <div>; the few modules it borrows
+# from the rest of the app (React hooks, analytics, upload/share helpers) are
+# replaced by stand-ins that do nothing. If anything goes wrong the plain
+# layout already in the page simply stays visible.
+_WRAPPED_LOADER_JS = r"""
+(function () {
+  var cfg = JSON.parse(document.getElementById('wrapped-data').textContent);
+  var root = document.getElementById('wrapped-root');
+  var simple = document.getElementById('wrapped-simple');
+  function offline() { return Promise.reject(new Error('offline archive')); }
+  function nothing() {}
+  try {
+    // The page must never reach the network; without fetch() the script uses
+    // the local image paths directly.
+    window.fetch = offline;
+
+    var chunk = self.webpackChunk_N_E[0][1], effects = [], loaded = {};
+    var standIns = {
+      26811: { Y: function (type, props) { return props; } },
+      33989: { I: function () { return {}; } },
+      14063: { n: function () { return { mutateAsync: offline }; } },
+      75834: {
+        useRef: function (value) { return { current: value }; },
+        useCallback: function (fn) { return fn; },
+        useEffect: function (fn) { effects.push(fn); }
+      },
+      79976: { Ay: {} },
+      84526: {
+        cv: function () { return false; }, qR: function () { return false; }, hs: nothing,
+        sb: { iosBridgeObjects: { isSupported: function () { return false; } } }
+      },
+      35085: { A: { wrappedViewed: nothing, wrappedExportPrepared: nothing,
+                    wrappedShareInitiated: nothing } },
+      35269: { A: nothing },
+      63918: { A: { src: cfg.logo } }
+    };
+    function load(id) {
+      if (standIns[id]) return standIns[id];
+      if (!loaded[id]) {
+        loaded[id] = { exports: {} };
+        chunk[id](loaded[id], loaded[id].exports, load);
+      }
+      return loaded[id].exports;
+    }
+    load.r = nothing;
+    load.d = function (target, getters) {
+      for (var key in getters) {
+        Object.defineProperty(target, key, { enumerable: true, get: getters[key] });
+      }
+    };
+    load.n = function (mod) { return function () { return mod; }; };
+    load.p = '';
+
+    var props = load(cfg.entry).default({
+      wrapped: cfg.wrapped,
+      onExit: function () { location.href = cfg.exit; },
+      onReady: nothing
+    });
+    var surface = document.createElement('div');
+    surface.className = props.className;
+    props.ref.current = surface;
+    root.appendChild(surface);
+    effects.forEach(function (run) { run(); });
+    simple.hidden = true;
+  } catch (err) {
+    root.textContent = '';
+    simple.hidden = false;
+    if (window.console) console.error('Wrapped design could not be shown:', err);
+  }
+})();
+"""
+
+_WRAPPED_PAGE_CSS = """\
+    * { box-sizing: border-box; }
+    html, body { margin: 0; background: #24112e; }
+    [hidden] { display: none !important; }
+    /* The design sizes itself in hundredths of the screen height; leave room for the header. */
+    html { scroll-padding-top: var(--header-height, 82px); }
+    #wrapped-root { --wrapped-vh: calc((100dvh - var(--header-height, 82px)) / 100); }
+    #wrapped-root .photo-viewer { height: 100%; }
+    /* Sharing needs Nomi.ai's servers, so its controls are left out. */
+    #wrapped-root [data-share], #wrapped-root [data-share-all], #wrapped-root [data-share-selection],
+    #wrapped-root .moment-options label:has(#anonymize) { display: none !important; }
+    #wrapped-simple {
+      max-width: 640px; margin: 0 auto; padding: 24px 18px 60px; color: #fff4e6; line-height: 1.6;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    #wrapped-simple h1, #wrapped-simple h2 { font-family: Georgia, serif; font-weight: 500; line-height: 1.2; }
+    #wrapped-simple section { background: #3b164c; border-radius: 12px; padding: 20px; margin: 0 0 18px; }
+    #wrapped-simple h2 { margin: 0 0 12px; }
+    #wrapped-simple img, #wrapped-simple video { display: block; width: 100%; border-radius: 8px; margin: 0 0 14px; }
+    #wrapped-simple dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 8px 14px; align-items: baseline; }
+    #wrapped-simple dd { margin: 0; font-size: 1.5rem; font-weight: 700; color: #d9ff61; text-align: right; }
+    #wrapped-simple .signature { font-family: Georgia, serif; font-style: italic; color: #e8c68c; }
+"""
+
+
+def _render_wrapped_simple(name: str, year: int, wrapped: dict) -> str:
+    """Plain rendering of a summary, for when the original design can't be used."""
+    def esc(value) -> str:
+        return html_lib.escape(str(value if value is not None else ""))
+
+    def paragraphs(text) -> str:
+        return "".join(f"<p>{esc(p.strip())}</p>"
+                       for p in str(text or "").split("\n\n") if p.strip())
+
+    parts = [f"<h1>{esc(name)} &amp; you, {year}</h1>"]
+    stats = wrapped.get("statHighlights") or []
+    if stats:
+        rows = "".join(
+            f"<dd>{esc(st.get('value'))}</dd><dt>{esc(st.get('label'))}"
+            + (f" <small>({esc(st['detail'])})</small>" if st.get("detail") else "") + "</dt>"
+            for st in stats)
+        parts.append(f"<section><h2>We had a lot to talk about.</h2><dl>{rows}</dl></section>")
+    for m in wrapped.get("memories") or []:
+        img = f'<img src="{esc(m["imageUrl"])}" alt="" loading="lazy">' if m.get("imageUrl") else ""
+        parts.append(f"<section>{img}<h2>{esc(m.get('title'))}</h2>{paragraphs(m.get('content'))}</section>")
+    closing = wrapped.get("closing") or {}
+    if closing.get("content") or closing.get("videoUrl"):
+        poster = f' poster="{esc(closing["imageUrl"])}"' if closing.get("imageUrl") else ""
+        video = (f'<video src="{esc(closing["videoUrl"])}"{poster} controls playsinline preload="none"></video>'
+                 if closing.get("videoUrl") else "")
+        parts.append(f"<section>{video}<h2>One last thing</h2>{paragraphs(closing.get('content'))}"
+                     f'<p class="signature">{esc(name)}</p></section>')
+    return "\n".join(parts)
+
+
+def render_wrapped_html(name: str, year: int, record: dict, design: dict | None,
+                        nav: str, exit_link: str, saved_at: str) -> str:
+    """Render one saved Wrapped summary as a page that works offline."""
+    files = record.get("files") or {}
+
+    def local(url: str | None) -> str | None:
+        # Anything that couldn't be downloaded is dropped; the design has a
+        # photo-less / video-less variant of every panel.
+        return "media/" + urllib.parse.quote(files[url]) if url in files else None
+
+    wrapped = json.loads(json.dumps(record["wrapped"]))
+    wrapped["name"]     = wrapped.get("name") or name
+    wrapped["names"]    = wrapped.get("names") or []
+    wrapped["memories"] = wrapped.get("memories") or []
+    wrapped["coverUrl"] = local(wrapped.get("coverUrl"))
+    wrapped["profileUrl"] = None
+    for m in wrapped["memories"]:
+        m["imageUrl"] = local(m.get("imageUrl"))
+        m["title"]    = m.get("title") or ""
+        # The text can start with blank lines, which would turn into empty
+        # paragraphs at the top of the panel.
+        m["content"]  = (m.get("content") or "").strip()
+    closing = wrapped.get("closing") or {}
+    for key in ("imageUrl", "videoUrl", "stillUrl"):
+        closing[key] = local(closing.get(key))
+    closing["content"] = (closing.get("content") or "").strip()
+    wrapped["closing"] = closing
+
+    simple = _render_wrapped_simple(wrapped["name"], year, wrapped)
+    moments = len(wrapped["memories"])
+    logo = ("data:image/svg+xml," + urllib.parse.quote(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 28" width="96" height="28">'
+        '<text x="0" y="21" font-family="Segoe UI,Roboto,sans-serif" font-size="22" '
+        'font-weight="700" fill="#a033f0">Nomi.ai</text></svg>'))
+
+    head = [
+        "<!DOCTYPE html>",
+        '<html lang="en">',
+        "<head>",
+        '  <meta charset="UTF-8">',
+        '  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">',
+        '  <link rel="icon" type="image/png" href="../favicon.png">',
+        '  <link rel="apple-touch-icon" href="../favicon.png">',
+        f"  <title>{html_lib.escape(name)} &mdash; Year-end Wrap {year}</title>",
+        f"  <style>{design['css']}</style>" if design else "",
+        f"  <style>\n{_WRAPPED_PAGE_CSS}{_WRAP_HEADER_CSS}\n  </style>",
+        "</head>",
+        "<body>",
+        "  <header>",
+        '    <div class="header-info">',
+        f"      <h1>{html_lib.escape(name)} &mdash; Year-end Wrap {year}</h1>",
+        f"      <p>{moments} moment{'s' if moments != 1 else ''}{_wrapped_saved_label(saved_at)}</p>",
+        "    </div>",
+        f"    {nav}",
+        "  </header>",
+        f"  <script>{_HEADER_HEIGHT_JS}</script>",
+        '  <div id="wrapped-root"></div>',
+        f'  <main id="wrapped-simple">\n{simple}\n  </main>',
+    ]
+    if design:
+        config = json.dumps({"wrapped": wrapped, "exit": exit_link, "logo": logo,
+                             "entry": 47731}).replace("<", "\\u003c")
+        head += [
+            f'  <script type="application/json" id="wrapped-data">{config}</script>',
+            f"  <script>{design['js']}</script>",
+            f"  <script>{_WRAPPED_LOADER_JS}</script>",
+        ]
+    else:
+        head.insert(1, _WRAPPED_SIMPLE_MARK)
+    return "\n".join(line for line in head if line) + "\n</body>\n</html>\n"
+
+
+def render_wraps_html(name: str, wraps: list, nav: str, saved_at: str) -> str:
+    """Render the page listing one Nomi's year-end wraps as Polaroid pictures.
+
+    *wraps* is a list of ``(year, href, picture_src or None)``; *saved_at* is
+    when the most recent one was backed up.
+    """
+    esc      = html_lib.escape
+    pictures = []
+    for year, href, src in sorted(wraps, reverse=True, key=lambda w: w[0]):
+        photo = f'<img src="{esc(src)}" alt="">' if src else ""
+        pictures.append(
+            f'    <a class="polaroid" href="{esc(href)}" aria-label="Year-end wrap {year}">'
+            f'<span class="photo">{photo}</span><span class="year">{year}</span></a>')
+    grid = "\n".join(pictures)
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link rel="icon" type="image/png" href="../favicon.png">
+  <link rel="apple-touch-icon" href="../favicon.png">
+  <title>{esc(name)} &mdash; Year-end Wraps</title>
+  <style>
+    * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+    body {{
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #1a1a2e; color: #e0e0e0; min-height: 100vh;
+    }}
+{_WRAP_HEADER_CSS}
+    main {{
+      max-width: 1100px; margin: 0 auto; padding: 48px 20px 60px;
+      display: flex; flex-wrap: wrap; justify-content: center; gap: 44px 40px;
+    }}
+    .polaroid {{
+      width: 270px; padding: 16px 16px 0; background: #faf8f2; border-radius: 3px;
+      text-decoration: none; box-shadow: 0 12px 32px rgba(0,0,0,0.5);
+      transform: rotate(-2.5deg); transition: transform 0.2s, box-shadow 0.2s;
+    }}
+    .polaroid:nth-child(3n+2) {{ transform: rotate(2deg); }}
+    .polaroid:nth-child(3n)   {{ transform: rotate(-1deg); }}
+    .polaroid:hover, .polaroid:focus-visible {{
+      transform: translateY(-6px); box-shadow: 0 20px 48px rgba(0,0,0,0.65);
+    }}
+    .photo {{
+      display: block; aspect-ratio: 1 / 1; overflow: hidden;
+      background: linear-gradient(135deg, #16213e 0%, #0f3460 100%);
+      box-shadow: inset 0 0 0 1px rgba(0,0,0,0.15);
+    }}
+    .photo img {{
+      display: block; width: 100%; height: 100%;
+      object-fit: cover; object-position: center top;
+    }}
+    /* Handwriting fonts that come with Windows, macOS/iOS, and Android. */
+    .year {{
+      display: flex; align-items: center; justify-content: center; height: 78px;
+      font-family: "Segoe Print", "Bradley Hand", "Noteworthy", "Ink Free", "Comic Neue", cursive;
+      font-size: 2.1rem; line-height: 1; color: #2b2b3a;
+    }}
+    footer {{ text-align: center; padding: 32px 16px; color: #555; font-size: 0.78rem; }}
+    @media (max-width: 640px) {{
+      main {{ padding: 32px 12px 40px; gap: 30px 22px; }}
+      .polaroid {{ width: min(230px, 80vw); padding: 13px 13px 0; }}
+      .year {{ height: 66px; font-size: 1.8rem; }}
+    }}
+  </style>
+</head>
+<body>
+  <header>
+    <div class="header-info">
+      <h1>{esc(name)} &mdash; Year-end Wraps</h1>
+      <p>{len(wraps)} year{"s" if len(wraps) != 1 else ""}{_wrapped_saved_label(saved_at)}</p>
+    </div>
+    {nav}
+  </header>
+  <main>
+{grid}
+  </main>
+  <footer>NomiVault &middot; Nomi.ai</footer>
+</body>
+</html>
+"""
+
+
+def write_wrapped_pages(nomi_dir: Path, safe_name: str, name: str,
+                        chat_link: str, mind_map_link: str | None,
+                        selfies_link: str | None) -> None:
+    """(Re-)render every saved Wrapped summary of one Nomi, plus the page listing them."""
+    wraps_link = _wraps_page_name(safe_name)
+    listed: list = []
+    saved_at = ""
+    for year in _saved_wrapped_years(nomi_dir, safe_name):
+        record    = _load_wrapped(nomi_dir, safe_name, year)
+        saved_at  = _wrapped_saved_at(nomi_dir, record)   # years ascend: ends on the newest
+        page_name = _wrapped_page_name(safe_name, year)
+        page      = nomi_dir / page_name
+        files     = record.get("files") or {}
+        closing   = record["wrapped"].get("closing") or {}
+        picture   = next((files[u] for u in (record["wrapped"].get("profileUrl"),
+                                             record["wrapped"].get("coverUrl"),
+                                             closing.get("imageUrl")) if u in files), None)
+        listed.append((year, page_name,
+                       "media/" + urllib.parse.quote(picture) if picture else None))
+        design = _load_wrapped_design(year)
+        if not design:
+            if page.exists():
+                with page.open(encoding="utf-8") as f:
+                    if _WRAPPED_SIMPLE_MARK not in f.read(300):
+                        continue   # keep the good page rather than downgrade it
+            elif year in _WRAPPED_DESIGNS:
+                _report_problem(f"The Wrapped {year} design files couldn't be fetched, so "
+                                f"the summary was saved with a plain layout")
+            else:
+                _report_problem(f"Wrapped {year} was saved with a plain layout — NomiVault "
+                                f"needs an update to support that year's design")
+        nav = _nav_bar("wrap", chat_link, mind_map_link, selfies_link, wraps_link)
+        page.write_text(render_wrapped_html(name, year, record, design, nav, wraps_link, saved_at),
+                        encoding="utf-8")
+        moments = len(record["wrapped"].get("memories") or [])
+        print(f"  Wrapped {year} ({moments} moments) → {page}")
+    if listed:
+        nav = _nav_bar("wraps", chat_link, mind_map_link, selfies_link, wraps_link)
+        (nomi_dir / wraps_link).write_text(render_wraps_html(name, listed, nav, saved_at), encoding="utf-8")
+
+
 def render_mind_map_html(nomi: dict, mind_map: dict[str, list],
                          chat_link: str | None = None,
-                         selfies_link: str | None = None) -> str:
+                         selfies_link: str | None = None,
+                         wraps_link: str | None = None) -> str:
     """Render the full mind map as a standalone, self-contained HTML file."""
     nomi_name  = nomi["name"]
     export_date = datetime.now().strftime("%b %d, %Y %I:%M %p")
@@ -1632,7 +2305,7 @@ def render_mind_map_html(nomi: dict, mind_map: dict[str, list],
         )
 
     body = "\n".join(sections_html) if sections_html else "<p>No mind map data found.</p>"
-    nav = _nav_bar("mindmap", chat_link, None, selfies_link)
+    nav = _nav_bar("mindmap", chat_link, None, selfies_link, wraps_link)
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -1762,7 +2435,8 @@ def render_mind_map_html(nomi: dict, mind_map: dict[str, list],
 def render_gallery_html(nomi: dict, selfies: list, safe_name: str,
                         chat_link: str | None = None,
                         mind_map_link: str | None = None,
-                        user_uploads: list | None = None) -> str:
+                        user_uploads: list | None = None,
+                        wraps_link: str | None = None) -> str:
     """Render a self-contained photo gallery page for all downloaded selfies."""
     nomi_name    = nomi["name"]
     export_date  = datetime.now().strftime("%b %d, %Y %I:%M %p")
@@ -1882,7 +2556,7 @@ def render_gallery_html(nomi: dict, selfies: list, safe_name: str,
         '</div>'
     ) if show_tabs else ""
 
-    nav = _nav_bar("media", chat_link, mind_map_link, None)
+    nav = _nav_bar("media", chat_link, mind_map_link, None, wraps_link)
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -2002,11 +2676,11 @@ def render_gallery_html(nomi: dict, selfies: list, safe_name: str,
       transition: background 0.15s, border-color 0.15s;
     }}
     .scroll-btn:hover {{ background: #1a2d3d; border-color: #4a9eff; }}
-    #btn-top {{ top: 72px; }}
+    /* Just below the header, however many lines its buttons take up. */
+    #btn-top {{ top: calc(var(--header-height, 82px) + 10px); }}
     #btn-bot {{ bottom: 24px; }}
     @media (max-width: 640px) {{
       .scroll-btn {{ width: 38px; height: 38px; right: 10px; }}
-      #btn-top {{ top: 100px; }}
     }}
   </style>
 </head>
@@ -2031,6 +2705,7 @@ def render_gallery_html(nomi: dict, selfies: list, safe_name: str,
       </div>
     </div>
   </main>
+  <script>{_HEADER_HEIGHT_JS}</script>
   <button id="btn-top" class="scroll-btn"
           onclick="document.documentElement.scrollTop=0"
           title="Scroll to top">&#9650;</button>
@@ -2361,7 +3036,8 @@ def render_html(nomi: dict, messages: list, new_count: int = 0,
                 is_group: bool = False,
                 speaker_avatars: dict | None = None,
                 description: str | None = None,
-                own_avatar_src: str | None = None) -> str:
+                own_avatar_src: str | None = None,
+                wraps_link: str | None = None) -> str:
     nomi_name = nomi["name"]
     relationship = nomi.get("relationshipType", "")
     created_raw = (nomi.get("created") or "")
@@ -2509,7 +3185,7 @@ def render_html(nomi: dict, messages: list, new_count: int = 0,
         f"Updated {export_date}",
     ] if p]
     meta_line = " &middot; ".join(meta_parts)
-    nav = _nav_bar("chat", None, mind_map_link, selfies_link)
+    nav = _nav_bar("chat", None, mind_map_link, selfies_link, wraps_link)
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -2671,7 +3347,6 @@ def render_html(nomi: dict, messages: list, new_count: int = 0,
       .bubble {{ max-width: 88%; font-size: 0.88rem; }}
       .voice-call-block {{ max-width: 100%; }}
       .scroll-btn {{ width: 38px; height: 38px; right: 10px; }}
-      #btn-top {{ top: 100px; }}
     }}
     /* ---- scroll buttons ---- */
     .scroll-btn {{
@@ -2685,7 +3360,8 @@ def render_html(nomi: dict, messages: list, new_count: int = 0,
       transition: background 0.15s, border-color 0.15s;
     }}
     .scroll-btn:hover {{ background: #1a2d3d; border-color: #4a9eff; }}
-    #btn-top {{ top: 72px; }}
+    /* Just below the header, however many lines its buttons take up. */
+    #btn-top {{ top: calc(var(--header-height, 82px) + 10px); }}
     #btn-bot {{ bottom: 24px; }}
   </style>
 </head>
@@ -2701,6 +3377,7 @@ def render_html(nomi: dict, messages: list, new_count: int = 0,
   <div class="chat-container">
 {chr(10).join(bubbles)}
   </div>
+  <script>{_HEADER_HEIGHT_JS}</script>
   <button id="btn-top" class="scroll-btn"
           onclick="document.documentElement.scrollTop=0"
           title="Scroll to top">&#9650;</button>
@@ -3162,6 +3839,19 @@ def _run(args) -> None:
         mm_lnk         = f"{safe_name}-mind-map.html"    if (using_token or (nomi_dir / f"{safe_name}-mind-map.html").exists())    else None
         selfies_lnk    = f"{safe_name}-media.html"        if (using_token or (nomi_dir / f"{safe_name}-media.html").exists())        else None
 
+        # --- year-end "Wrapped" summaries -------------------------------
+        # An extra, so nothing unexpected in it may stop the main archive.
+        try:
+            if using_token:
+                update_wrapped(nomi_dir, safe_name, cached_num_id, args.token)
+            write_wrapped_pages(nomi_dir, safe_name, name, chat_lnk, mm_lnk, selfies_lnk)
+        except Exception as exc:
+            _report_problem(f"Couldn't archive the Wrapped summary: "
+                            f"{type(exc).__name__}: {exc}")
+        wraps_lnk = _wraps_page_name(safe_name)
+        if not (nomi_dir / wraps_lnk).exists():
+            wraps_lnk = None
+
         # --- mind map (token path only) ---------------------------------
         all_mm_terms: list = cache.get("mind_map_terms", [])
         if using_token:
@@ -3171,7 +3861,8 @@ def _run(args) -> None:
 
             mm_html  = render_mind_map_html(nomi, mm_by_category,
                                              chat_link=chat_lnk,
-                                             selfies_link=selfies_lnk)
+                                             selfies_link=selfies_lnk,
+                                             wraps_link=wraps_lnk)
             mm_path  = nomi_dir / f"{safe_name}-mind-map.html"
             mm_path.write_text(mm_html, encoding="utf-8")
             print(f"  Mind map → {mm_path}")
@@ -3329,7 +4020,8 @@ def _run(args) -> None:
             gallery_html = render_gallery_html(nomi, all_selfies, safe_name,
                                                chat_link=chat_lnk,
                                                mind_map_link=mm_lnk,
-                                               user_uploads=all_user_uploads)
+                                               user_uploads=all_user_uploads,
+                                               wraps_link=wraps_lnk)
             gallery_path = nomi_dir / f"{safe_name}-media.html"
             gallery_path.write_text(gallery_html, encoding="utf-8")
             print(f"  Media gallery → {gallery_path}")
@@ -3387,6 +4079,7 @@ def _run(args) -> None:
             safe_name      = safe_name,
             user_uploads   = all_user_uploads,
             own_avatar_src = own_avatar_src,
+            wraps_link  = wraps_lnk,
         )
         out_path = nomi_dir / f"{safe_name}-chat.html"
         out_path.write_text(html, encoding="utf-8")
