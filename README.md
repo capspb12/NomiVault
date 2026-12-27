@@ -173,7 +173,10 @@ Each Nomi gets its own folder, named `<NomiName>-<numericID>` (e.g. `Aria-123456
 ```
 output/
   index.html                          Landing page — cards linking to every archived Nomi
-  manifest.json, sw.js, favicon.png   PWA / home-screen support files
+  manifest.json, sw.js                PWA / home-screen support files
+  nomi-icon.svg                       Built-in icon, used when there is no favicon.png
+  favicon.png                         Your own icon, if you supplied one (see below)
+  wrapped-design/<year>/              Nomi.ai's design files for the year-end wraps, kept so they're only downloaded once
   <NomiName>-<numericID>/
     <NomiName>-chat.html              Full chat transcript with voice call transcripts inline
     <NomiName>-mind-map.html          Mind map with Lore, Topics, and Goals sections
@@ -198,6 +201,8 @@ output/
 If you're upgrading from an older version that wrote everything flat into the output directory, the next run automatically moves each Nomi's existing files into its new folder — no manual cleanup needed.
 
 If a Nomi (or group chat) is later deleted from your account, its folder and files stay exactly where they are; it just gets a "Deleted on Nomi.ai" badge on the landing page instead of disappearing.
+
+**Using your own icon:** pages show a built-in "N" icon in the browser tab. To use a different one, put a square PNG (512×512 or larger) named `favicon.png` next to `nomivault.py` before the next run. To replace it later, also delete the copy in the output directory. iPhone and iPad home-screen shortcuts only get an icon if you supply a `favicon.png`.
 
 Open any `.html` file directly in Chrome or Edge. No web server is needed.
 

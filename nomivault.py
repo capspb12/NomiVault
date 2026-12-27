@@ -12,7 +12,7 @@ If auto-discovery fails, follow the DevTools step in the README to find the URL,
 then pass it via --messages-url.
 """
 
-__version__ = "1.7.0"
+__version__ = "1.7.1"
 
 import argparse
 import base64
@@ -115,6 +115,55 @@ _PWA_ICON_SVG = """\
         font-size="340" font-weight="700" text-anchor="middle" fill="#e94560">N</text>
 </svg>
 """
+
+
+
+def _has_favicon() -> bool:
+    """True if the user supplied a favicon.png (next to the script or in the output folder)."""
+    return ((OUTPUT_DIR / "favicon.png").exists()
+            or (Path(__file__).parent / "favicon.png").exists())
+
+
+def _icon_links(prefix: str) -> str:
+    """
+    Return the <head> icon tags: the user's favicon.png if there is one,
+    otherwise the built-in nomi-icon.svg.  Only one is ever linked, because
+    browsers don't reliably fall back to a second icon when the first is missing.
+    """
+    if _has_favicon():
+        return (f'  <link rel="icon" type="image/png" href="{prefix}favicon.png">\n'
+                f'  <link rel="apple-touch-icon" href="{prefix}favicon.png">')
+    # No apple-touch-icon here: iOS doesn't accept SVG for home-screen icons.
+    return f'  <link rel="icon" type="image/svg+xml" href="{prefix}nomi-icon.svg">'
+
+
+_ICON_LINKS_RE = re.compile(
+    r'  <link rel="icon" type="image/[a-z+]+" href="\.\./(?:favicon\.png|nomi-icon\.svg)">'
+    r'(?:\n  <link rel="apple-touch-icon" href="\.\./favicon\.png">)?'
+)
+
+
+def _refresh_icon_links(folder: Path) -> None:
+    """
+    Point a folder's saved pages at the current icon.  Pages rendered this run
+    are already right; this is for ones that weren't (e.g. a deleted Nomi's).
+    """
+    links = _icon_links("../")
+    for page in folder.glob("*.html"):
+        with page.open(encoding="utf-8") as f:
+            found = _ICON_LINKS_RE.search(f.read(2000))
+        if found and found.group(0) != links:
+            text = page.read_text(encoding="utf-8")
+            page.write_text(_ICON_LINKS_RE.sub(lambda _: links, text, count=1), encoding="utf-8")
+
+
+def _pwa_manifest() -> str:
+    """Return manifest.json, leaving out favicon.png when there isn't one."""
+    if _has_favicon():
+        return _PWA_MANIFEST
+    manifest = json.loads(_PWA_MANIFEST)
+    manifest["icons"] = [i for i in manifest["icons"] if i["src"] != "favicon.png"]
+    return json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
 
 
 # ---------------------------------------------------------------------------
@@ -2082,8 +2131,7 @@ def render_wrapped_html(name: str, year: int, record: dict, design: dict | None,
         "<head>",
         '  <meta charset="UTF-8">',
         '  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">',
-        '  <link rel="icon" type="image/png" href="../favicon.png">',
-        '  <link rel="apple-touch-icon" href="../favicon.png">',
+        _icon_links("../"),
         f"  <title>{html_lib.escape(name)} &mdash; Year-end Wrap {year}</title>",
         f"  <style>{design['css']}</style>" if design else "",
         f"  <style>\n{_WRAPPED_PAGE_CSS}{_WRAP_HEADER_CSS}\n  </style>",
@@ -2133,8 +2181,7 @@ def render_wraps_html(name: str, wraps: list, nav: str, saved_at: str) -> str:
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <link rel="icon" type="image/png" href="../favicon.png">
-  <link rel="apple-touch-icon" href="../favicon.png">
+{_icon_links("../")}
   <title>{esc(name)} &mdash; Year-end Wraps</title>
   <style>
     * {{ box-sizing: border-box; margin: 0; padding: 0; }}
@@ -2312,8 +2359,7 @@ def render_mind_map_html(nomi: dict, mind_map: dict[str, list],
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <link rel="icon" type="image/png" href="../favicon.png">
-  <link rel="apple-touch-icon" href="../favicon.png">
+{_icon_links("../")}
   <title>{nomi_name} &mdash; Mind Map</title>
   <style>
     * {{ box-sizing: border-box; margin: 0; padding: 0; }}
@@ -2563,8 +2609,7 @@ def render_gallery_html(nomi: dict, selfies: list, safe_name: str,
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <link rel="icon" type="image/png" href="../favicon.png">
-  <link rel="apple-touch-icon" href="../favicon.png">
+{_icon_links("../")}
   <title>{nomi_name} &mdash; Media</title>
   <style>
     * {{ box-sizing: border-box; margin: 0; padding: 0; }}
@@ -2860,8 +2905,7 @@ def render_landing_html(entries: list[dict]) -> str:
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <link rel="icon" type="image/png" href="favicon.png">
-  <link rel="apple-touch-icon" href="favicon.png">
+{_icon_links("")}
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="NomiVault">
@@ -3192,8 +3236,7 @@ def render_html(nomi: dict, messages: list, new_count: int = 0,
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <link rel="icon" type="image/png" href="../favicon.png">
-  <link rel="apple-touch-icon" href="../favicon.png">
+{_icon_links("../")}
   <title>{nomi_name} &mdash; Chat</title>
   <style>
     * {{ box-sizing: border-box; margin: 0; padding: 0; }}
@@ -4320,14 +4363,15 @@ def _run(args) -> None:
         landing_path.write_text(landing_html, encoding="utf-8")
         print(f"Landing page → {landing_path}")
 
-        (OUTPUT_DIR / "manifest.json").write_text(_PWA_MANIFEST, encoding="utf-8")
+        (OUTPUT_DIR / "manifest.json").write_text(_pwa_manifest(), encoding="utf-8")
         (OUTPUT_DIR / "sw.js").write_text(_SW_JS, encoding="utf-8")
         icon_path = OUTPUT_DIR / "nomi-icon.svg"
         if not icon_path.exists():
             icon_path.write_text(_PWA_ICON_SVG, encoding="utf-8")
 
         # Copy favicon.png from next to nomivault.py into the output directory
-        # if the user has placed one there.  Only copies once; a custom icon
+        # if the user has placed one there (without one, the pages use
+        # nomi-icon.svg instead).  Only copies once; a custom icon
         # already in the output directory is never overwritten.
         src_favicon = Path(__file__).parent / "favicon.png"
         dst_favicon = OUTPUT_DIR / "favicon.png"
@@ -4335,6 +4379,9 @@ def _run(args) -> None:
             import shutil
             shutil.copy2(src_favicon, dst_favicon)
             print(f"  Favicon → {dst_favicon}")
+
+        for entry in landing_entries:
+            _refresh_icon_links(OUTPUT_DIR / entry["folder_name"])
 
     print("\nAll done. Open index.html in any browser.")
 
